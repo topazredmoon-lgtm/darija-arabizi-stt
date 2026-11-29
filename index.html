@@ -119,7 +119,20 @@ let noise = 0.012, speech = false, silentFor = 0, voiceBuf = [], queue = [], pum
 
 function status(msg, err=false){ statusEl.textContent = msg; statusEl.classList.toggle('err', err); }
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Edge/Chrome freeze background tabs: no timers, no network. When the tab comes
+// back, cut short any back-off wait and restart pieces that went quiet.
+const wakers = new Set(), live = new Set();
+const sleep = ms => new Promise(r => {
+  const done = () => { clearTimeout(t); wakers.delete(done); r(); };
+  const t = setTimeout(done, ms); wakers.add(done);
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (loading) progress(); return; }
+  [...wakers].forEach(w => w());
+  live.forEach(p => { if (Date.now() - p.last > 5000) p.ctl.abort(); });
+  if (loading) progress();
+});
+let loading = false;
 
 const MB = n => (n / 1048576).toFixed(0);
 let got = 0, retries = 0;
@@ -129,7 +142,8 @@ function progress(){
   startBtn.textContent = 'Loading model… ' + pct + '%';
   status('Downloading the speech model: ' + MB(got) + ' / ' + MB(TOTAL) + ' MB (' + pct + '%). ' +
     'Saved as it goes: if the connection drops or you close the page, it continues from here.' +
-    (retries ? ' (' + retries + ' piece(s) re-tried)' : ''));
+    (retries ? ' (' + retries + ' piece(s) re-tried)' : '') +
+    (document.hidden ? ' Keep this tab in front: the browser pauses downloads in background tabs.' : ''));
 }
 
 // Download one file in Range pieces; every finished piece is kept in Cache Storage,
@@ -152,8 +166,9 @@ async function getFile(f){
     for (let attempt = 0; ; attempt++){
       // Watchdog: a piece that receives no bytes for STALL_MS is aborted and retried.
       const ctl = new AbortController();
-      let last = Date.now(), recv = 0;
-      const dog = setInterval(() => { if (Date.now() - last > STALL_MS) ctl.abort(); }, 2000);
+      let recv = 0;
+      const lp = { ctl, last: Date.now() }; live.add(lp);
+      const dog = setInterval(() => { if (Date.now() - lp.last > STALL_MS) ctl.abort(); }, 2000);
       try {
         const r = await fetch(url, { headers:{ Range:'bytes=' + start + '-' + end }, cache:'no-store', signal:ctl.signal });
         if (r.status !== 206 && !(r.status === 200 && n === 1)) throw new Error('HTTP ' + r.status);
@@ -163,15 +178,15 @@ async function getFile(f){
           const { done, value } = await reader.read();
           if (done) break;
           if (recv + value.length > len) throw new Error('piece too long');
-          b.set(value, recv); recv += value.length; got += value.length; last = Date.now(); progress();
+          b.set(value, recv); recv += value.length; got += value.length; lp.last = Date.now(); progress();
         }
         if (recv !== len) throw new Error('short piece ' + recv + '/' + len);
-        clearInterval(dog);
+        clearInterval(dog); live.delete(lp);
         out.set(b, start);
         if (cache){ try { await cache.put(key, new Response(b)); } catch(e){} }
         return;
       } catch(e){
-        clearInterval(dog);
+        clearInterval(dog); live.delete(lp);
         got -= recv; recv = 0;
         if (attempt >= 40) throw e;
         retries++; progress();
@@ -189,8 +204,8 @@ async function loadModel(){
   try {
     ort.env.logLevel = 'error';
     try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch(e){}
-    got = 0; retries = 0; progress();
-    const [graph, data] = await Promise.all([getFile(GRAPH), getFile(DATA)]);
+    got = 0; retries = 0; loading = true; progress();
+    const [graph, data] = await Promise.all([getFile(GRAPH), getFile(DATA)]).finally(() => { loading = false; });
     startBtn.textContent = 'Starting…';
     status('Starting the speech engine…');
     session = await ort.InferenceSession.create(graph, {
