@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Darija → Arabizi — live speech to text</title>
+<style>
+  :root { color-scheme: dark; --bg:#0e1013; --panel:#171a20; --line:#2a2f39; --ink:#f3eee2; --dim:#9aa2ae; --accent:#e63946; --ok:#43c99a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:24px 18px 60px; }
+  main { max-width:760px; margin:0 auto; }
+  h1 { font-size:1.6rem; margin:0 0 4px; letter-spacing:-.02em; }
+  .sub { color:var(--dim); margin:0 0 24px; font-size:.92rem; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; }
+  button { font:inherit; cursor:pointer; }
+  #start { width:100%; padding:16px 20px; border:0; border-radius:10px; background:var(--accent); color:#fff; font-weight:700; font-size:1.05rem; }
+  #start:disabled { opacity:.6; cursor:default; }
+  #start.stop { background:#3a3f49; }
+  .row { display:flex; align-items:center; gap:12px; margin-top:14px; }
+  .meter { flex:1; height:10px; background:#0b0d10; border-radius:99px; overflow:hidden; border:1px solid var(--line); }
+  #level { height:100%; width:0%; background:linear-gradient(90deg,var(--ok),var(--accent)); transition:width .08s linear; }
+  #status { min-height:1.4em; color:var(--dim); font-size:.88rem; margin-top:10px; }
+  #status.err { color:#ff8f96; }
+  #live { min-height:1.5em; margin:14px 0 4px; color:var(--accent); font-style:italic; font-size:.9rem; }
+  #lines { list-style:none; margin:0; padding:0; }
+  #lines li { padding:10px 0; border-bottom:1px solid var(--line); font-size:1.15rem; word-break:break-word; }
+  #lines li:first-child { border-top:1px solid var(--line); }
+  .empty { color:var(--dim); font-style:italic; font-size:.92rem; }
+  details { color:var(--dim); font-size:.85rem; }
+  summary { cursor:pointer; color:var(--ink); }
+  code { color:#ffd9a0; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+  table { border-collapse:collapse; margin-top:10px; }
+  th,td { border:1px solid var(--line); padding:4px 12px; text-align:left; }
+  th { color:var(--ink); }
+  .tiny { font-size:.78rem; color:var(--dim); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Darija → Arabizi</h1>
+  <p class="sub">Live Moroccan Arabic speech recognition, in your browser. Nothing is uploaded; the model runs on your device.</p>
+
+  <section class="card">
+    <button id="start" disabled>Loading model…</button>
+    <div class="row"><div class="meter"><div id="level"></div></div><span class="tiny" id="miclabel">mic</span></div>
+    <div id="status">Preparing the speech model (about 355 MB the first time; it is then cached by your browser).</div>
+    <div id="live"></div>
+  </section>
+
+  <section class="card">
+    <ul id="lines"><li class="empty">Your sentences will appear here, one per line.</li></ul>
+  </section>
+
+  <details>
+    <summary>Arabizi orthography used (editable in the page source)</summary>
+    <p><code>3</code> = ع (3afak, m3a) · <code>7</code> = ح (7lib, sba7 lkhir) · <code>9</code> = ق (9elb, 9hwa) · <code>2</code> = ء / أ / إ (so2al).</p>
+    <table>
+      <tr><th>Arabic</th><th>Arabizi</th><th>Arabic</th><th>Arabizi</th></tr>
+      <tr><td>ا</td><td>a</td><td>ب</td><td>b</td></tr>
+      <tr><td>ت / ط</td><td>t</td><td>ث</td><td>ch</td></tr>
+      <tr><td>ج</td><td>j</td><td>ح</td><td>7</td></tr>
+      <tr><td>خ</td><td>kh</td><td>د / ض</td><td>d</td></tr>
+      <tr><td>ذ / ز / ظ</td><td>z</td><td>ر</td><td>r</td></tr>
+      <tr><td>س / ص</td><td>s</td><td>ش</td><td>ch</td></tr>
+      <tr><td>ع</td><td>3</td><td>غ</td><td>gh</td></tr>
+      <tr><td>ف</td><td>f</td><td>ق</td><td>9</td></tr>
+      <tr><td>ك</td><td>k</td><td>ل</td><td>l</td></tr>
+      <tr><td>م</td><td>m</td><td>ن</td><td>n</td></tr>
+      <tr><td>ه / ة</td><td>h / a</td><td>و</td><td>w / ou</td></tr>
+      <tr><td>ي</td><td>y / i</td><td>ء / أ / إ</td><td>2</td></tr>
+    </table>
+    <p class="tiny">The letters are a proposed default; change <code>ARABIZI</code> in the source to adjust them. The four digits above are fixed by the model's own vocabulary.</p>
+  </details>
+</main>
+
+<script type="module">
+import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.mjs';
+
+const MODEL = 'https://huggingface.co/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx';
+const DATA  = 'https://huggingface.co/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx.data';
+ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+ort.env.wasm.numThreads = 1;
+
+// Arabic -> Arabizi. The four throat letters are forced to digits by the ASR vocabulary itself.
+const ARABIZI = {
+  'ا':'a','أ':'2','إ':'2','آ':'a','ء':'2','ؤ':'2','ئ':'2',
+  'ب':'b','ت':'t','ث':'ch','ج':'j','ح':'7','خ':'kh','د':'d','ذ':'z',
+  'ر':'r','ز':'z','س':'s','ش':'ch','ص':'s','ض':'d','ط':'t','ظ':'z',
+  'ع':'3','غ':'gh','ف':'f','ق':'9','ك':'k','ل':'l','م':'m','ن':'n',
+  'ه':'h','ة':'a','و':'w','ى':'a','ي':'y',
+  'ـ':'','\u064b':'','\u064c':'','\u064d':'','\u064e':'','\u064f':'','\u0650':'','\u0651':'','\u0652':'','\u0670':''
+};
+// Token ids of the Wav2Vec2 CTC vocabulary (blank / pad = 64, word separator = 2).
+const IDS = ['ا','_','ك','ن','@','ذ','ٖ','ش','غ','آ','ص','ي','ث','n','ج','d','ئ','ة','ه','ز','ع','ف','i','r','v','ڸ','k','ِ','ء','ر','s','t','ى','ـ',' ','ؤ','ق','ض','م','ل','…','ط','ت','ّ','c','ظ','e','؟','h','ب','o','س','a','د','p','أ','ْ','\n','خ','ح','و','إ','|','[UNK]','[PAD]'];
+
+const $ = id => document.getElementById(id);
+const startBtn = $('start'), statusEl = $('status'), levelEl = $('level'), liveEl = $('live'), linesEl = $('lines');
+let session = null, stream = null, actx = null, node = null, running = false, busy = false;
+let noise = 0.012, speech = false, silentFor = 0, voiceBuf = [], queue = [], pumping = false;
+
+function status(msg, err=false){ statusEl.textContent = msg; statusEl.classList.toggle('err', err); }
+
+async function loadModel(){
+  try {
+    status('Downloading the speech model (about 355 MB the first time)…');
+    ort.env.logLevel = 'error';
+    const [modelBuf, dataBuf] = await Promise.all([
+      fetch(MODEL).then(r => { if(!r.ok) throw new Error('model '+r.status); return r.arrayBuffer(); }),
+      fetch(DATA).then(r => { if(!r.ok) throw new Error('data '+r.status); return r.arrayBuffer(); })
+    ]);
+    status('Starting the speech engine…');
+    session = await ort.InferenceSession.create(modelBuf, {
+      executionProviders:['wasm'],
+      externalData:[{ data:dataBuf, path:'model-int8.onnx.data' }],
+      intraOpNumThreads:1, interOpNumThreads:1
+    });
+    startBtn.disabled = false;
+    startBtn.textContent = 'Start mic';
+    status('Ready. Press Start mic, allow microphone access, and speak in Darija.');
+  } catch(e){
+    status('Could not load the model: ' + (e && e.message ? e.message : e), true);
+    startBtn.textContent = 'Retry model load';
+    startBtn.disabled = false;
+    startBtn.onclick = () => { startBtn.onclick = toggle; startBtn.disabled = true; loadModel(); };
+  }
+}
+
+function toArabizi(text){
+  let out = '';
+  for (const ch of text){
+    if (ch === ' ') { out += ' '; continue; }
+    const m = ARABIZI[ch];
+    if (m !== undefined) out += m;
+    else if (/[a-zA-Z0-9.,!?'\-]/.test(ch)) out += ch;
+    // unknown Arabic punctuation is dropped
+  }
+  out = out.replace(/\s+/g,' ').trim();
+  out = out.replace(/([aeiouy])a\b/g,'$a'); // light cleanup; wording stays as spoken
+  return out;
+}
+
+function decode(logits){
+  const T = logits.dims[1], V = logits.dims[2], d = logits.data;
+  let prev = 64, parts = [];
+  for (let t=0; t<T; t++){
+    let best = 0, bv = -Infinity;
+    for (let v=0; v<V; v++){ const x = d[t*V+v]; if (x > bv){ bv = x; best = v; } }
+    if (best !== 64 && best !== prev){
+      const c = IDS[best] || '';
+      parts.push(c === '|' ? ' ' : c);
+    }
+    prev = best;
+  }
+  return toArabizi(parts.join('').replace(/\u2003/g,' '));
+}
+
+function addLine(text){
+  if (!text) return;
+  const empty = linesEl.querySelector('.empty'); if (empty) empty.remove();
+  const li = document.createElement('li'); li.textContent = text; linesEl.appendChild(li);
+  window.scrollTo({top:document.body.scrollHeight, behavior:'smooth'});
+}
+
+async function transcribe(){
+  if (busy) return;
+  busy = true;
+  const pcm = new Float32Array(voiceBuf.length);
+  let mean = 0; for (let i=0;i<pcm.length;i++) mean += pcm[i]; mean /= pcm.length;
+  let varr = 0; for (let i=0;i<pcm.length;i++) varr += (pcm[i]-mean)**2; varr /= pcm.length;
+  const inv = 1/Math.sqrt(varr + 1e-5);
+  for (let i=0;i<pcm.length;i++) pcm[i] = (pcm[i]-mean)*inv;
+  try {
+    const out = await session.run({ input_values: new ort.Tensor('float32', pcm, [1, pcm.length]) });
+    const key = Object.keys(out)[0];
+    const text = decode(out[key]);
+    if (text) addLine(text);
+  } catch(e){ status('Transcription error: '+(e&&e.message?e.message:e), true); }
+  busy = false;
+}
+
+function pump(){
+  if (pumping) return; pumping = true;
+  (async () => {
+    while (queue.length){ voiceBuf = queue.shift(); await transcribe(); }
+    pumping = false;
+  })();
+}
+
+async function toggle(){
+  if (running){
+    running = false;
+    if (node) node.disconnect();
+    if (stream) stream.getTracks().forEach(t=>t.stop());
+    if (actx) actx.close();
+    startBtn.textContent = 'Start mic'; startBtn.classList.remove('stop');
+    status('Stopped.');
+    return;
+  }
+  try {
+    status('Opening microphone…');
+    stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
+    actx = new AudioContext({sampleRate:16000});
+    await actx.resume();
+    const src = actx.createMediaStreamSource(stream);
+    node = actx.createScriptProcessor(4096, 1, 1);
+    node.onaudioprocess = e => {
+      const a = e.inputBuffer.getChannelData(0);
+      let sum = 0; for (let i=0;i<a.length;i++) sum += a[i]*a[i];
+      const rms = Math.sqrt(sum/a.length);
+      levelEl.style.width = Math.min(100, rms*450).toFixed(0)+'%';
+      noise = 0.985*noise + 0.015*Math.min(rms, 0.05);
+      const thr = Math.max(noise*2.6, 0.012);
+      if (rms > thr){
+        if (!speech){ voiceBuf = []; liveEl.textContent = 'listening…'; }
+        speech = true; silentFor = 0;
+        for (let i=0;i<a.length;i++) voiceBuf.push(a[i]);
+        if (voiceBuf.length > 16*16000){ queue.push(voiceBuf.slice()); voiceBuf=[]; speech=false; liveEl.textContent=''; pump(); }
+      } else if (speech){
+        silentFor += a.length/16000;
+        for (let i=0;i<a.length;i++) voiceBuf.push(a[i]);
+        if (silentFor > 0.65){
+          speech = false; liveEl.textContent = '';
+          if (voiceBuf.length > 0.45*16000){ queue.push(voiceBuf.slice()); pump(); }
+          voiceBuf = [];
+        }
+      }
+    };
+    const sink = actx.createGain(); sink.gain.value = 0;
+    src.connect(node); node.connect(sink); sink.connect(actx.destination);
+    running = true;
+    startBtn.textContent = 'Stop mic'; startBtn.classList.add('stop');
+    status('Listening. Speak a sentence, then pause briefly.');
+  } catch(e){ status('Microphone error: '+(e&&e.message?e.message:e), true); }
+}
+
+startBtn.onclick = toggle;
+loadModel();
+</script>
+</body>
+</html>
