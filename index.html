@@ -105,9 +105,14 @@ async function loadModel(){
   try {
     status('Downloading the speech model (about 355 MB the first time; then it is cached)…');
     ort.env.logLevel = 'error';
-    session = await ort.InferenceSession.create(MODEL, {
+    const [modelBuf, dataBuf] = await Promise.all([
+      fetch(MODEL).then(r => { if(!r.ok) throw new Error('model '+r.status); return r.arrayBuffer(); }),
+      fetch(DATA).then(r => { if(!r.ok) throw new Error('data '+r.status); return r.arrayBuffer(); })
+    ]);
+    status('Starting the speech engine…');
+    session = await ort.InferenceSession.create(modelBuf, {
       executionProviders:['wasm'],
-      externalData:[{ data:DATA, path:'model-int8.onnx.data' }],
+      externalData:[{ data:dataBuf, path:'model-int8.onnx.data' }],
       intraOpNumThreads:1, interOpNumThreads:1
     });
     startBtn.disabled = false;
