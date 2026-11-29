@@ -57,17 +57,17 @@
     <table>
       <tr><th>Arabic</th><th>Arabizi</th><th>Arabic</th><th>Arabizi</th></tr>
       <tr><td>ا</td><td>a</td><td>ب</td><td>b</td></tr>
-      <tr><td>ت / ط</td><td>t</td><td>ث</td><td>ch</td></tr>
-      <tr><td>ج</td><td>j</td><td>ح</td><td>7</td></tr>
-      <tr><td>خ</td><td>kh</td><td>د / ض</td><td>d</td></tr>
-      <tr><td>ذ / ز / ظ</td><td>z</td><td>ر</td><td>r</td></tr>
-      <tr><td>س / ص</td><td>s</td><td>ش</td><td>ch</td></tr>
-      <tr><td>ع</td><td>3</td><td>غ</td><td>gh</td></tr>
-      <tr><td>ف</td><td>f</td><td>ق</td><td>9</td></tr>
-      <tr><td>ك</td><td>k</td><td>ل</td><td>l</td></tr>
-      <tr><td>م</td><td>m</td><td>ن</td><td>n</td></tr>
-      <tr><td>ه / ة</td><td>h / a</td><td>و</td><td>w / ou</td></tr>
-      <tr><td>ي</td><td>y / i</td><td>ء / أ / إ</td><td>2</td></tr>
+      <tr><td>ت / ط / ث</td><td>t</td><td>ج</td><td>j</td></tr>
+      <tr><td>ح</td><td>7</td><td>خ</td><td>kh</td></tr>
+      <tr><td>د / ض</td><td>d</td><td>ذ / ز / ظ</td><td>z</td></tr>
+      <tr><td>ر</td><td>r</td><td>س / ص</td><td>s</td></tr>
+      <tr><td>ش</td><td>ch</td><td>ع</td><td>3</td></tr>
+      <tr><td>غ</td><td>gh</td><td>ف</td><td>f</td></tr>
+      <tr><td>ق</td><td>9</td><td>ك</td><td>k</td></tr>
+      <tr><td>ل</td><td>l</td><td>م</td><td>m</td></tr>
+      <tr><td>ن</td><td>n</td><td>ه / ة</td><td>h / a</td></tr>
+      <tr><td>و</td><td>w / o</td><td>ي</td><td>y / i</td></tr>
+      <tr><td>ء / أ / إ</td><td>2</td><td>ى</td><td>a</td></tr>
     </table>
     <p class="tiny">The letters are a proposed default; change <code>ARABIZI</code> in the source to adjust them. The four digits above are fixed by the model's own vocabulary.</p>
   </details>
@@ -84,14 +84,15 @@ ort.env.wasm.numThreads = 1;
 // Arabic -> Arabizi. The four throat letters are forced to digits by the ASR vocabulary itself.
 const ARABIZI = {
   'ا':'a','أ':'2','إ':'2','آ':'a','ء':'2','ؤ':'2','ئ':'2',
-  'ب':'b','ت':'t','ث':'ch','ج':'j','ح':'7','خ':'kh','د':'d','ذ':'z',
+  'ب':'b','ت':'t','ث':'t','ج':'j','ح':'7','خ':'kh','د':'d','ذ':'z',
   'ر':'r','ز':'z','س':'s','ش':'ch','ص':'s','ض':'d','ط':'t','ظ':'z',
-  'ع':'3','غ':'gh','ف':'f','ق':'9','ك':'k','ل':'l','م':'m','ن':'n',
+  'ع':'3','غ':'gh','ف':'f','ق':'9','ك':'k','ڸ':'l','ل':'l','م':'m','ن':'n',
   'ه':'h','ة':'a','و':'w','ى':'a','ي':'y',
+  '؟':'?','…':'...','ٖ':'','ِ':'','ّ':'','ْ':'',
   'ـ':'','\u064b':'','\u064c':'','\u064d':'','\u064e':'','\u064f':'','\u0650':'','\u0651':'','\u0652':'','\u0670':''
 };
 // Token ids of the Wav2Vec2 CTC vocabulary (blank / pad = 64, word separator = 2).
-const IDS = ['ا','_','ك','ن','@','ذ','ٖ','ش','غ','آ','ص','ي','ث','n','ج','d','ئ','ة','ه','ز','ع','ف','i','r','v','ڸ','k','ِ','ء','ر','s','t','ى','ـ',' ','ؤ','ق','ض','م','ل','…','ط','ت','ّ','c','ظ','e','؟','h','ب','o','س','a','د','p','أ','ْ','\n','خ','ح','و','إ','|','[UNK]','[PAD]'];
+const IDS = ['ا','_','|','ك','ن','@','ذ','ٖ','ش','غ','آ','ص','ي','ث','n','ج','d','ئ','ة','ه','ز','ع','ف','i','r','v','ڸ','k','ِ','ء','ر','s','t','ى','ـ',' ','ؤ','ق','ض','م','ل','…','ط','ت','ّ','c','ظ','e','؟','h','ب','o','س','a','د','p','أ','ْ','\n','خ','ح','و','إ','[UNK]','[PAD]'];
 
 const $ = id => document.getElementById(id);
 const startBtn = $('start'), statusEl = $('status'), levelEl = $('level'), liveEl = $('live'), linesEl = $('lines');
@@ -102,16 +103,11 @@ function status(msg, err=false){ statusEl.textContent = msg; statusEl.classList.
 
 async function loadModel(){
   try {
-    status('Downloading the speech model (about 355 MB the first time)…');
+    status('Downloading the speech model (about 355 MB the first time; then it is cached)…');
     ort.env.logLevel = 'error';
-    const [modelBuf, dataBuf] = await Promise.all([
-      fetch(MODEL).then(r => { if(!r.ok) throw new Error('model '+r.status); return r.arrayBuffer(); }),
-      fetch(DATA).then(r => { if(!r.ok) throw new Error('data '+r.status); return r.arrayBuffer(); })
-    ]);
-    status('Starting the speech engine…');
-    session = await ort.InferenceSession.create(modelBuf, {
+    session = await ort.InferenceSession.create(MODEL, {
       executionProviders:['wasm'],
-      externalData:[{ data:dataBuf, path:'model-int8.onnx.data' }],
+      externalData:[{ data:DATA, path:'model-int8.onnx.data' }],
       intraOpNumThreads:1, interOpNumThreads:1
     });
     startBtn.disabled = false;
@@ -126,17 +122,19 @@ async function loadModel(){
 }
 
 function toArabizi(text){
+  const chars = Array.from(text);
   let out = '';
-  for (const ch of text){
+  for (let i=0;i<chars.length;i++){
+    const ch = chars[i], next = chars[i+1] || ' ';
     if (ch === ' ') { out += ' '; continue; }
+    if (ch === 'ي' && next === ' ') { out += 'i'; continue; }
+    if (ch === 'و' && next === ' ') { out += 'o'; continue; }
     const m = ARABIZI[ch];
     if (m !== undefined) out += m;
     else if (/[a-zA-Z0-9.,!?'\-]/.test(ch)) out += ch;
     // unknown Arabic punctuation is dropped
   }
-  out = out.replace(/\s+/g,' ').trim();
-  out = out.replace(/([aeiouy])a\b/g,'$a'); // light cleanup; wording stays as spoken
-  return out;
+  return out.replace(/\s+/g,' ').trim();
 }
 
 function decode(logits){
@@ -234,6 +232,9 @@ async function toggle(){
 }
 
 startBtn.onclick = toggle;
+if (new URLSearchParams(location.search).has('test')) {
+  window.__darija = { decode, toArabizi, get session(){ return session; }, ort };
+}
 loadModel();
 </script>
 </body>
