@@ -44,7 +44,7 @@
   <section class="card">
     <button id="start" disabled>Loading model…</button>
     <div class="row"><div class="meter"><div id="level"></div></div><span class="tiny" id="miclabel">mic</span></div>
-    <div id="status">Preparing the speech model (about 355 MB the first time; it is then cached by your browser).</div>
+    <div id="status">Preparing the speech model (about 340 MB the first time, saved on this device after that).</div>
     <div id="live"></div>
   </section>
 
@@ -74,15 +74,29 @@
   </details>
 </main>
 
+<script>
+// Enable multi-threaded inference: install coi-sw.js once, then reload under it.
+window.__coiReady = new Promise(done => {
+  const sw = navigator.serviceWorker;
+  if (self.crossOriginIsolated || !sw || !self.isSecureContext || sw.controller || sessionStorage.getItem('coiTried')) return done();
+  sessionStorage.setItem('coiTried', '1');
+  sw.register('coi-sw.js').then(() => sw.ready).then(() => location.reload(), done);
+});
+</script>
 <script type="module">
 import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.mjs';
 
-const MODEL = 'https://huggingface.co/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx';
-const DATA  = 'https://huggingface.co/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx.data';
-const MODEL_MIRROR = 'https://hf-mirror.com/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx';
-const DATA_MIRROR  = 'https://hf-mirror.com/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx.data';
+// Model files. ?base=<url> overrides the host (used for local tests).
+const BASE = new URLSearchParams(location.search).get('base') || 'https://huggingface.co/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/';
+const GRAPH = { name:'model-int8.onnx',      size:3455538 };
+const DATA  = { name:'model-int8.onnx.data', size:355163136 };
+const CHUNK = 4 * 1024 * 1024;   // downloaded in 4 MB pieces
+const PARALLEL = 4;              // pieces in flight at once
+const CACHE_NAME = 'darija-model-v1';
 ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
-ort.env.wasm.numThreads = 1;
+// Threads need cross-origin isolation (given by coi-sw.js on GitHub Pages); otherwise one thread.
+const THREADS = self.crossOriginIsolated ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency||2) - 1)) : 1;
+ort.env.wasm.numThreads = THREADS;
 
 // Arabic -> Arabizi. The four throat letters are forced to digits by the ASR vocabulary itself.
 const ARABIZI = {
@@ -99,44 +113,77 @@ const IDS = ['ا','_','|','ك','ن','@','ذ','ٖ','ش','غ','آ','ص','ي','ث',
 
 const $ = id => document.getElementById(id);
 const startBtn = $('start'), statusEl = $('status'), levelEl = $('level'), liveEl = $('live'), linesEl = $('lines');
-let session = null, stream = null, actx = null, node = null, running = false, busy = false;
+let session = null, stream = null, actx = null, node = null, running = false, segs = [];
 let noise = 0.012, speech = false, silentFor = 0, voiceBuf = [], queue = [], pumping = false;
 
 function status(msg, err=false){ statusEl.textContent = msg; statusEl.classList.toggle('err', err); }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function fetchModelFile(urls, label){
-  let last;
-  for (const url of urls){
-    for (let attempt=0; attempt<2; attempt++){
+const MB = n => (n / 1048576).toFixed(0);
+let got = 0, retries = 0;
+const TOTAL = GRAPH.size + DATA.size;
+function progress(){
+  const pct = Math.floor(100 * got / TOTAL);
+  startBtn.textContent = 'Loading model… ' + pct + '%';
+  status('Downloading the speech model: ' + MB(got) + ' / ' + MB(TOTAL) + ' MB (' + pct + '%). ' +
+    'Saved as it goes: if the connection drops or you close the page, it continues from here.' +
+    (retries ? ' (' + retries + ' piece(s) re-tried)' : ''));
+}
+
+// Download one file in Range pieces; every finished piece is kept in Cache Storage,
+// so a dropped connection or a reload only costs the pieces still in flight.
+async function getFile(f){
+  let cache = null;
+  try { cache = await caches.open(CACHE_NAME); } catch(e){}
+  const n = Math.ceil(f.size / CHUNK), out = new Uint8Array(f.size);
+  const url = BASE + f.name;
+  let next = 0;
+  async function piece(i){
+    const start = i * CHUNK, end = Math.min(f.size, start + CHUNK) - 1, len = end - start + 1;
+    const key = 'https://darija-model.cache/' + f.name + '/' + f.size + '/' + i;
+    if (cache){
       try {
-        const r = await fetch(url, {cache:'default'});
-        if (!r.ok) throw new Error('HTTP '+r.status);
-        return await r.arrayBuffer();
+        const hit = await cache.match(key);
+        if (hit){ const b = new Uint8Array(await hit.arrayBuffer()); if (b.length === len){ out.set(b, start); got += len; progress(); return; } }
+      } catch(e){}
+    }
+    for (let attempt = 0; ; attempt++){
+      try {
+        const r = await fetch(url, { headers:{ Range:'bytes=' + start + '-' + end }, cache:'no-store' });
+        if (r.status !== 206 && !(r.status === 200 && n === 1)) throw new Error('HTTP ' + r.status);
+        const b = new Uint8Array(await r.arrayBuffer());
+        if (b.length !== len) throw new Error('short piece ' + b.length + '/' + len);
+        out.set(b, start); got += len; progress();
+        if (cache){ try { await cache.put(key, new Response(b)); } catch(e){} }
+        return;
       } catch(e){
-        last = e;
-        status(label+' interrupted ('+(e && e.message ? e.message : e)+'). Retrying…');
-        await sleep(1500 * (attempt+1));
+        if (attempt >= 40) throw e;
+        retries++; progress();
+        await sleep(Math.min(20000, 1000 * 2 ** Math.min(attempt, 5)));
       }
     }
   }
-  throw last;
+  const workers = [];
+  for (let w = 0; w < PARALLEL; w++) workers.push((async () => { while (next < n) await piece(next++); })());
+  await Promise.all(workers);
+  return out;
 }
 
 async function loadModel(){
   try {
-    status('Downloading the speech model (about 355 MB the first time; then it is cached)…');
     ort.env.logLevel = 'error';
-    const dataBuf = await fetchModelFile([DATA, DATA_MIRROR], 'Model download');
+    try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch(e){}
+    got = 0; retries = 0; progress();
+    const graph = await getFile(GRAPH);
+    const data  = await getFile(DATA);
+    startBtn.textContent = 'Starting…';
     status('Starting the speech engine…');
-    const options = url => ({
+    session = await ort.InferenceSession.create(graph, {
       executionProviders:['wasm'],
-      externalData:[{ data:dataBuf, path:'model-int8.onnx.data' }],
-      intraOpNumThreads:1, interOpNumThreads:1
+      externalData:[{ data, path:DATA.name }],
+      intraOpNumThreads:THREADS, interOpNumThreads:1
     });
-    try { session = await ort.InferenceSession.create(MODEL, options(MODEL)); }
-    catch(e){ status('Trying the mirror…'); session = await ort.InferenceSession.create(MODEL_MIRROR, options(MODEL_MIRROR)); }
     startBtn.disabled = false;
     startBtn.textContent = 'Start mic';
     status('Ready. Press Start mic, allow microphone access, and speak in Darija.');
@@ -186,30 +233,75 @@ function addLine(text){
   window.scrollTo({top:document.body.scrollHeight, behavior:'smooth'});
 }
 
-async function transcribe(){
-  if (busy) return;
-  busy = true;
-  const pcm = new Float32Array(voiceBuf.length);
+async function transcribe(buf){
+  const pcm = Float32Array.from(buf);
   let mean = 0; for (let i=0;i<pcm.length;i++) mean += pcm[i]; mean /= pcm.length;
   let varr = 0; for (let i=0;i<pcm.length;i++) varr += (pcm[i]-mean)**2; varr /= pcm.length;
   const inv = 1/Math.sqrt(varr + 1e-5);
   for (let i=0;i<pcm.length;i++) pcm[i] = (pcm[i]-mean)*inv;
+  const t0 = performance.now();
   try {
     const out = await session.run({ input_values: new ort.Tensor('float32', pcm, [1, pcm.length]) });
-    const key = Object.keys(out)[0];
-    const text = decode(out[key]);
+    const text = decode(out[Object.keys(out)[0]]);
+    segs.push({ sec:+(pcm.length/16000).toFixed(2), ms:Math.round(performance.now()-t0), text });
     if (text) addLine(text);
   } catch(e){ status('Transcription error: '+(e&&e.message?e.message:e), true); }
-  busy = false;
 }
 
+// Finished sentences wait here; each is transcribed on its own copy of the audio.
 function pump(){
   if (pumping) return; pumping = true;
   (async () => {
-    while (queue.length){ voiceBuf = queue.shift(); await transcribe(); }
+    while (queue.length){
+      liveEl.textContent = 'transcribing…';
+      await transcribe(queue.shift());
+    }
+    liveEl.textContent = speech ? 'listening…' : '';
     pumping = false;
   })();
 }
+
+let SR = 16000;
+function onAudio(a){
+  if (!running) return;
+  if (SR !== 16000) {
+    const ratio = SR / 16000, n = Math.floor(a.length / ratio), out = new Float32Array(n);
+    for (let i=0;i<n;i++) out[i] = a[Math.floor(i*ratio)];
+    a = out;
+  }
+  let sum = 0; for (let i=0;i<a.length;i++) sum += a[i]*a[i];
+  const rms = Math.sqrt(sum/a.length);
+  levelEl.style.width = Math.min(100, rms*450).toFixed(0)+'%';
+  noise = 0.985*noise + 0.015*Math.min(rms, 0.05);
+  const thr = Math.max(noise*2.6, 0.012);
+  if (rms > thr){
+    if (!speech){ voiceBuf = []; if (!pumping) liveEl.textContent = 'listening…'; }
+    speech = true; silentFor = 0;
+    for (let i=0;i<a.length;i++) voiceBuf.push(a[i]);
+    if (voiceBuf.length > 16*16000){ queue.push(voiceBuf); voiceBuf = []; speech = false; pump(); }
+  } else if (speech){
+    silentFor += a.length/16000;
+    for (let i=0;i<a.length;i++) voiceBuf.push(a[i]);
+    if (silentFor > 0.65){
+      speech = false;
+      if (voiceBuf.length > 0.45*16000){ queue.push(voiceBuf); pump(); }
+      else if (!pumping) liveEl.textContent = '';
+      voiceBuf = [];
+    }
+  }
+}
+
+// Mic capture runs in an AudioWorklet (audio thread), so it keeps every sample
+// even while the model is busy on the main thread.
+const WORKLET = `class Tap extends AudioWorkletProcessor {
+  constructor(){ super(); this.b = new Float32Array(2048); this.n = 0; }
+  process(inputs){
+    const ch = inputs[0] && inputs[0][0];
+    if (ch) for (let i=0;i<ch.length;i++){ this.b[this.n++] = ch[i]; if (this.n === this.b.length){ this.port.postMessage(this.b); this.b = new Float32Array(2048); this.n = 0; } }
+    return true;
+  }
+}
+registerProcessor('tap', Tap);`;
 
 async function toggle(){
   if (running){
@@ -217,6 +309,7 @@ async function toggle(){
     if (node) node.disconnect();
     if (stream) stream.getTracks().forEach(t=>t.stop());
     if (actx) actx.close();
+    speech = false; voiceBuf = []; levelEl.style.width = '0%';
     startBtn.textContent = 'Start mic'; startBtn.classList.remove('stop');
     status('Stopped.');
     return;
@@ -226,37 +319,18 @@ async function toggle(){
     stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
     actx = new AudioContext({sampleRate:16000});
     await actx.resume();
+    SR = actx.sampleRate;
     const src = actx.createMediaStreamSource(stream);
-    const SR = actx.sampleRate;
-    node = actx.createScriptProcessor(4096, 1, 1);
-    node.onaudioprocess = e => {
-      let a = e.inputBuffer.getChannelData(0);
-      if (SR !== 16000) {
-        const ratio = SR / 16000, n = Math.floor(a.length / ratio), out = new Float32Array(n);
-        for (let i=0;i<n;i++) out[i] = a[Math.floor(i*ratio)];
-        a = out;
-      }
-      let sum = 0; for (let i=0;i<a.length;i++) sum += a[i]*a[i];
-      const rms = Math.sqrt(sum/a.length);
-      levelEl.style.width = Math.min(100, rms*450).toFixed(0)+'%';
-      noise = 0.985*noise + 0.015*Math.min(rms, 0.05);
-      const thr = Math.max(noise*2.6, 0.012);
-      if (rms > thr){
-        if (!speech){ voiceBuf = []; liveEl.textContent = 'listening…'; }
-        speech = true; silentFor = 0;
-        for (let i=0;i<a.length;i++) voiceBuf.push(a[i]);
-        if (voiceBuf.length > 16*16000){ queue.push(voiceBuf.slice()); voiceBuf=[]; speech=false; liveEl.textContent=''; pump(); }
-      } else if (speech){
-        silentFor += a.length/16000;
-        for (let i=0;i<a.length;i++) voiceBuf.push(a[i]);
-        if (silentFor > 0.65){
-          speech = false; liveEl.textContent = '';
-          if (voiceBuf.length > 0.45*16000){ queue.push(voiceBuf.slice()); pump(); }
-          voiceBuf = [];
-        }
-      }
-    };
     const sink = actx.createGain(); sink.gain.value = 0;
+    if (actx.audioWorklet){
+      const url = URL.createObjectURL(new Blob([WORKLET], {type:'application/javascript'}));
+      await actx.audioWorklet.addModule(url);
+      node = new AudioWorkletNode(actx, 'tap');
+      node.port.onmessage = e => onAudio(e.data);
+    } else {
+      node = actx.createScriptProcessor(4096, 1, 1);
+      node.onaudioprocess = e => onAudio(new Float32Array(e.inputBuffer.getChannelData(0)));
+    }
     src.connect(node); node.connect(sink); sink.connect(actx.destination);
     running = true;
     startBtn.textContent = 'Stop mic'; startBtn.classList.add('stop');
@@ -266,9 +340,9 @@ async function toggle(){
 
 startBtn.onclick = toggle;
 if (new URLSearchParams(location.search).has('test')) {
-  window.__darija = { decode, toArabizi, get session(){ return session; }, ort };
+  window.__darija = { decode, toArabizi, segs, THREADS, get session(){ return session; }, ort };
 }
-loadModel();
+window.__coiReady.then(loadModel);
 </script>
 </body>
 </html>
