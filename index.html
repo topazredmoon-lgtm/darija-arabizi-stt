@@ -91,7 +91,8 @@ const BASE = new URLSearchParams(location.search).get('base') || 'https://huggin
 const GRAPH = { name:'model-int8.onnx',      size:3455538 };
 const DATA  = { name:'model-int8.onnx.data', size:355163136 };
 const CHUNK = 4 * 1024 * 1024;   // downloaded in 4 MB pieces
-const PARALLEL = 4;              // pieces in flight at once
+const PARALLEL = 4;              // pieces in flight at once (per file)
+const STALL_MS = 30000;          // no bytes for this long -> abort and retry the piece
 const CACHE_NAME = 'darija-model-v1';
 ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 // Threads need cross-origin isolation (given by coi-sw.js on GitHub Pages); otherwise one thread.
@@ -149,15 +150,29 @@ async function getFile(f){
       } catch(e){}
     }
     for (let attempt = 0; ; attempt++){
+      // Watchdog: a piece that receives no bytes for STALL_MS is aborted and retried.
+      const ctl = new AbortController();
+      let last = Date.now(), recv = 0;
+      const dog = setInterval(() => { if (Date.now() - last > STALL_MS) ctl.abort(); }, 2000);
       try {
-        const r = await fetch(url, { headers:{ Range:'bytes=' + start + '-' + end }, cache:'no-store' });
+        const r = await fetch(url, { headers:{ Range:'bytes=' + start + '-' + end }, cache:'no-store', signal:ctl.signal });
         if (r.status !== 206 && !(r.status === 200 && n === 1)) throw new Error('HTTP ' + r.status);
-        const b = new Uint8Array(await r.arrayBuffer());
-        if (b.length !== len) throw new Error('short piece ' + b.length + '/' + len);
-        out.set(b, start); got += len; progress();
+        const b = new Uint8Array(len);
+        const reader = r.body.getReader();
+        for (;;){
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (recv + value.length > len) throw new Error('piece too long');
+          b.set(value, recv); recv += value.length; got += value.length; last = Date.now(); progress();
+        }
+        if (recv !== len) throw new Error('short piece ' + recv + '/' + len);
+        clearInterval(dog);
+        out.set(b, start);
         if (cache){ try { await cache.put(key, new Response(b)); } catch(e){} }
         return;
       } catch(e){
+        clearInterval(dog);
+        got -= recv; recv = 0;
         if (attempt >= 40) throw e;
         retries++; progress();
         await sleep(Math.min(20000, 1000 * 2 ** Math.min(attempt, 5)));
@@ -175,8 +190,7 @@ async function loadModel(){
     ort.env.logLevel = 'error';
     try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch(e){}
     got = 0; retries = 0; progress();
-    const graph = await getFile(GRAPH);
-    const data  = await getFile(DATA);
+    const [graph, data] = await Promise.all([getFile(GRAPH), getFile(DATA)]);
     startBtn.textContent = 'Starting…';
     status('Starting the speech engine…');
     session = await ort.InferenceSession.create(graph, {
