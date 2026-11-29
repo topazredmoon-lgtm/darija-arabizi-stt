@@ -79,6 +79,8 @@ import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/o
 
 const MODEL = 'https://huggingface.co/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx';
 const DATA  = 'https://huggingface.co/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx.data';
+const MODEL_MIRROR = 'https://hf-mirror.com/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx';
+const DATA_MIRROR  = 'https://hf-mirror.com/darija-asr-host/wav2vec2-darija-arabizi-int8/resolve/main/model-int8.onnx.data';
 ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 ort.env.wasm.numThreads = 1;
 
@@ -102,22 +104,44 @@ let noise = 0.012, speech = false, silentFor = 0, voiceBuf = [], queue = [], pum
 
 function status(msg, err=false){ statusEl.textContent = msg; statusEl.classList.toggle('err', err); }
 
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function fetchModelFile(urls, label){
+  let last;
+  for (const url of urls){
+    for (let attempt=0; attempt<2; attempt++){
+      try {
+        const r = await fetch(url, {cache:'default'});
+        if (!r.ok) throw new Error('HTTP '+r.status);
+        return await r.arrayBuffer();
+      } catch(e){
+        last = e;
+        status(label+' interrupted ('+(e && e.message ? e.message : e)+'). Retrying…');
+        await sleep(1500 * (attempt+1));
+      }
+    }
+  }
+  throw last;
+}
+
 async function loadModel(){
   try {
     status('Downloading the speech model (about 355 MB the first time; then it is cached)…');
     ort.env.logLevel = 'error';
-    const dataBuf = await fetch(DATA).then(r => { if(!r.ok) throw new Error('data '+r.status); return r.arrayBuffer(); });
+    const dataBuf = await fetchModelFile([DATA, DATA_MIRROR], 'Model download');
     status('Starting the speech engine…');
-    session = await ort.InferenceSession.create(MODEL, {
+    const options = url => ({
       executionProviders:['wasm'],
       externalData:[{ data:dataBuf, path:'model-int8.onnx.data' }],
       intraOpNumThreads:1, interOpNumThreads:1
     });
+    try { session = await ort.InferenceSession.create(MODEL, options(MODEL)); }
+    catch(e){ status('Trying the mirror…'); session = await ort.InferenceSession.create(MODEL_MIRROR, options(MODEL_MIRROR)); }
     startBtn.disabled = false;
     startBtn.textContent = 'Start mic';
     status('Ready. Press Start mic, allow microphone access, and speak in Darija.');
   } catch(e){
-    status('Could not load the model: ' + (e && e.message ? e.message : e), true);
+    status('Could not load the model: ' + (e && e.message ? e.message : e) + '. Press Retry.', true);
     startBtn.textContent = 'Retry model load';
     startBtn.disabled = false;
     startBtn.onclick = () => { startBtn.onclick = toggle; startBtn.disabled = true; loadModel(); };
